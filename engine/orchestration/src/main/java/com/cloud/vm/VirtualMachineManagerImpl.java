@@ -40,7 +40,10 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -506,6 +509,10 @@ public class VirtualMachineManagerImpl extends ManagerBase implements VirtualMac
     static final ConfigKey<Boolean> HaVmRestartHostUp = new ConfigKey<Boolean>("Advanced", Boolean.class, "ha.vm.restart.hostup", "true",
             "If an out-of-band stop of a VM is detected and its host is up, then power on the VM", true);
 
+    static final ConfigKey<Integer> OutOfBandStopHandlerThreads = new ConfigKey<Integer>("Advanced", Integer.class,
+            "vm.outofband.stop.handler.threads", "5",
+            "Number of threads for handling out-of-band VM stops", false, ConfigKey.Scope.Global);
+
     static final ConfigKey<Long> SystemVmRootDiskSize = new ConfigKey<Long>("Advanced",
             Long.class, "systemvm.root.disk.size", "-1",
             "Size of root volume (in GB) of system VMs and virtual routers", true);
@@ -513,6 +520,11 @@ public class VirtualMachineManagerImpl extends ManagerBase implements VirtualMac
     private boolean syncTransitioningVmPowerState;
 
     ScheduledExecutorService _executor = null;
+
+    // Out-of-band stop handling must not run on the MessageBus publish gate (it is global per management server).
+    ExecutorService outOfBandStopExecutor = null;
+
+    private final Set<Long> vmIdsWithOutOfBandStopInProgress = ConcurrentHashMap.newKeySet();
 
     private long _nodeId;
 
@@ -901,6 +913,9 @@ public class VirtualMachineManagerImpl extends ManagerBase implements VirtualMac
 
     @Override
     public boolean stop() {
+        if (outOfBandStopExecutor != null) {
+            outOfBandStopExecutor.shutdown();
+        }
         return true;
     }
 
@@ -911,6 +926,7 @@ public class VirtualMachineManagerImpl extends ManagerBase implements VirtualMac
         VmWorkMigrate.init(_entityMgr);
 
         _executor = Executors.newScheduledThreadPool(1, new NamedThreadFactory("Vm-Operations-Cleanup"));
+        outOfBandStopExecutor = Executors.newFixedThreadPool(OutOfBandStopHandlerThreads.value(), new NamedThreadFactory("Vm-OutOfBand-Stop-Handler"));
         _nodeId = ManagementServerNode.getManagementServerId();
 
         _agentMgr.registerForHostEvents(this, true, true, true);
@@ -5247,7 +5263,7 @@ public class VirtualMachineManagerImpl extends ManagerBase implements VirtualMac
         return new ConfigKey<?>[] { ClusterDeltaSyncInterval, StartRetry, VmDestroyForcestop, VmOpCancelInterval, VmOpCleanupInterval, VmOpCleanupWait,
                 VmOpLockStateRetry, VmOpWaitInterval, ExecuteInSequence, VmJobCheckInterval, VmJobTimeout, VmJobStateReportInterval,
                 VmConfigDriveLabel, VmConfigDriveOnPrimaryPool, VmConfigDriveForceHostCacheUse, VmConfigDriveUseHostCacheOnUnsupportedPool,
-                HaVmRestartHostUp, ResourceCountRunningVMsonly, AllowExposeHypervisorHostname, AllowExposeHypervisorHostnameAccountLevel, SystemVmRootDiskSize,
+                HaVmRestartHostUp, OutOfBandStopHandlerThreads, ResourceCountRunningVMsonly, AllowExposeHypervisorHostname, AllowExposeHypervisorHostnameAccountLevel, SystemVmRootDiskSize,
                 AllowExposeDomainInMetadata, MetadataCustomCloudName, VmMetadataManufacturer, VmMetadataProductName,
                 VmSyncPowerStateTransitioning, SystemVmEnableUserData
         };
@@ -5400,45 +5416,11 @@ public class VirtualMachineManagerImpl extends ManagerBase implements VirtualMac
                     && vm.getHypervisorType() != HypervisorType.VMware
                     && vm.getHypervisorType() != HypervisorType.Hyperv) {
                 logger.info("Detected out-of-band stop of HA enabled VM {}, transitioning to Stopped and scheduling HA restart (investigate=false).", vm);
-                if (!_haMgr.hasPendingHaWork(vm.getId())) {
-                    // The power state report already confirmed the VM is off
-                    // (e.g. OOM-killed QEMU process). We cannot use _haMgr.scheduleRestart() because it
-                    // calls advanceStop(), which submits a VM work job and blocks waiting for completion.
-                    // This code runs on the AgentManager-Handler thread, and the VM job queue does not
-                    // dispatch jobs from this context — causing an indefinite block that leaves the VM
-                    // stuck in Running. Instead we release resources, transition to Stopped, and insert
-                    // an HA work item directly into op_ha_work (Step.Scheduled) for the HA worker to pick up.
-                    final VirtualMachineProfile profile = new VirtualMachineProfileImpl(vm);
-                    releaseVmResources(profile, true);
-
-                    // Save lastHostId before transition (stateTransitTo sets hostId=null)
-                    final Long lastHostId = vm.getHostId();
-                    try {
-                        stateTransitTo(vm, VirtualMachine.Event.FollowAgentPowerOffReport, null);
-                    } catch (final NoTransitionException e) {
-                        logger.warn("Failed to transition VM {} to Stopped state: {}", vm, e.getMessage());
-                        return;
-                    }
-
-                    _alertMgr.sendAlert(AlertManager.AlertType.ALERT_TYPE_SYNC, vm.getDataCenterId(), vm.getPodIdToDeployIn(),
-                            VM_SYNC_ALERT_SUBJECT, String.format("VM %s(%s) stopped out-of-band (OOM-killed or crashed). HA restart scheduled.",
-                                    vm.getHostName(), vm.getInstanceName()));
-
-                    // Insert HA work item directly — bypasses advanceStop/job queue entirely
-                    final VMInstanceVO refreshedVm = _vmDao.findByUuid(vm.getUuid());
-                    final Long haHostId = lastHostId != null ? lastHostId : refreshedVm.getLastHostId();
-                    if (haHostId == null || haHostId == 0L) {
-                        logger.warn("Cannot schedule HA for VM {} — no valid host_id available (would violate FK constraint).", vm);
-                    } else {
-                        final HaWorkVO work = new HaWorkVO(refreshedVm.getId(), refreshedVm.getType(),
-                                WorkType.HA, HighAvailabilityManager.Step.Scheduled, haHostId,
-                                refreshedVm.getState(), 0, refreshedVm.getUpdated(), null);
-                        _haDao.persist(work);
-                        logger.info("Scheduled VM for HA: {}", refreshedVm);
-                    }
-                } else {
+                if (_haMgr.hasPendingHaWork(vm.getId())) {
                     logger.info("VM {} already has a pending HA task working on it.", vm);
+                    return;
                 }
+                submitOutOfBandStopOfHaVm(vm);
                 return;
             }
 
@@ -5478,6 +5460,91 @@ public class VirtualMachineManagerImpl extends ManagerBase implements VirtualMac
         case Error:
         default:
             break;
+        }
+    }
+
+    protected void submitOutOfBandStopOfHaVm(final VMInstanceVO vm) {
+        final long vmId = vm.getId();
+        if (!vmIdsWithOutOfBandStopInProgress.add(vmId)) {
+            logger.info("Out-of-band stop of VM {} is already being handled.", vm);
+            return;
+        }
+        try {
+            outOfBandStopExecutor.submit(new OutOfBandStopTask(vmId));
+        } catch (final RejectedExecutionException e) {
+            vmIdsWithOutOfBandStopInProgress.remove(vmId);
+            logger.warn("Unable to queue out-of-band stop handling for VM {}: {}", vm, e.getMessage());
+        }
+    }
+
+    protected class OutOfBandStopTask extends ManagedContextRunnable {
+        private final long vmId;
+
+        OutOfBandStopTask(final long vmId) {
+            this.vmId = vmId;
+        }
+
+        @Override
+        protected void runInContext() {
+            try {
+                handleOutOfBandStopOfHaVm(vmId);
+            } catch (final Exception e) {
+                logger.error("Failed to handle out-of-band stop of VM with ID {}", vmId, e);
+            } finally {
+                vmIdsWithOutOfBandStopInProgress.remove(vmId);
+            }
+        }
+    }
+
+    protected void handleOutOfBandStopOfHaVm(final long vmId) {
+        final VMInstanceVO vm = _vmDao.findById(vmId);
+        if (vm == null) {
+            logger.warn("VM with ID {} no longer exists, skipping out-of-band stop handling.", vmId);
+            return;
+        }
+        // State may have changed while this task was queued.
+        if (vm.getState() != State.Running
+                || !(PowerState.PowerOff.equals(vm.getPowerState()) || PowerState.PowerReportMissing.equals(vm.getPowerState()))
+                || CollectionUtils.isNotEmpty(_workJobDao.listPendingWorkJobs(VirtualMachine.Type.Instance, vmId))
+                || _haMgr.hasPendingHaWork(vmId)) {
+            logger.info("Skipping out-of-band stop handling for VM {} (state: {}, power state: {}); it changed since the report.",
+                    vm, vm.getState(), vm.getPowerState());
+            return;
+        }
+
+        // The power state report already confirmed the VM is off
+        // (e.g. OOM-killed QEMU process). We cannot use _haMgr.scheduleRestart() because it
+        // calls advanceStop(), which submits a VM work job and blocks waiting for completion,
+        // and the VM job queue does not dispatch jobs from this context. Instead we release
+        // resources, transition to Stopped, and insert an HA work item directly into
+        // op_ha_work (Step.Scheduled) for the HA worker to pick up.
+        final VirtualMachineProfile profile = new VirtualMachineProfileImpl(vm);
+        releaseVmResources(profile, true);
+
+        // Save lastHostId before transition (stateTransitTo sets hostId=null)
+        final Long lastHostId = vm.getHostId();
+        try {
+            stateTransitTo(vm, VirtualMachine.Event.FollowAgentPowerOffReport, null);
+        } catch (final NoTransitionException e) {
+            logger.warn("Failed to transition VM {} to Stopped state: {}", vm, e.getMessage());
+            return;
+        }
+
+        _alertMgr.sendAlert(AlertManager.AlertType.ALERT_TYPE_SYNC, vm.getDataCenterId(), vm.getPodIdToDeployIn(),
+                VM_SYNC_ALERT_SUBJECT, String.format("VM %s(%s) stopped out-of-band (OOM-killed or crashed). HA restart scheduled.",
+                        vm.getHostName(), vm.getInstanceName()));
+
+        // Insert HA work item directly — bypasses advanceStop/job queue entirely
+        final VMInstanceVO refreshedVm = _vmDao.findByUuid(vm.getUuid());
+        final Long haHostId = lastHostId != null ? lastHostId : refreshedVm.getLastHostId();
+        if (haHostId == null || haHostId == 0L) {
+            logger.warn("Cannot schedule HA for VM {} — no valid host_id available (would violate FK constraint).", vm);
+        } else {
+            final HaWorkVO work = new HaWorkVO(refreshedVm.getId(), refreshedVm.getType(),
+                    WorkType.HA, HighAvailabilityManager.Step.Scheduled, haHostId,
+                    refreshedVm.getState(), 0, refreshedVm.getUpdated(), null);
+            _haDao.persist(work);
+            logger.info("Scheduled VM for HA: {}", refreshedVm);
         }
     }
 
